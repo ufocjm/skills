@@ -5,7 +5,7 @@ description: Manage Clash / Mihomo subscriptions, proxy nodes, routing rules, ru
 
 # SubBoost Clash Subscription Manager
 
-Operate SubBoost via `scripts/subboost.py` (relative to this skill directory). Never store instance URLs or credentials inside the skill directory; runtime config lives in `~/.config/subboost/config.json` (or `SUBBOOST_URL` / `SUBBOOST_USERNAME` / `SUBBOOST_PASSWORD`) and cookies/metadata cache in `~/.cache/subboost/`.
+Operate SubBoost via `scripts/subboost.py` (relative to this skill directory). Never store instance URLs or credentials inside the skill directory; everything persisted lives under `~/.subboost/`: `config.json` (URL / username / password, also settable through `SUBBOOST_URL` / `SUBBOOST_USERNAME` / `SUBBOOST_PASSWORD`), `cache/`, and `backups/`. Set `SUBBOOST_HOME` to relocate the whole directory.
 
 ## 1. Connect
 
@@ -93,8 +93,28 @@ python3 <skill_dir>/scripts/subboost.py yaml <sub_id> --grep "claude.ai"
 python3 <skill_dir>/scripts/subboost.py yaml <sub_id> --section rules --limit 30
 ```
 
+If the result is wrong, undo with `backup restore` (section 5) instead of re-typing the old config by hand.
+
+## 5. Backups & Undo
+
+Every command that writes to a subscription first saves a full snapshot of it to `~/.subboost/backups/<instance>/<subscription_id>/`, and refuses to write when the snapshot fails (`BACKUP_FAILED`). Each command prints `backup: <path>` on stderr. `refresh`, `delete`, `reset-link`, and the automatic refresh after `create` are snapshotted the same way.
+
+- Each subscription keeps its latest 10 snapshots; older ones are pruned. Set `SUBBOOST_BACKUP_KEEP` to change that. One command invocation is one snapshot, so a multi-step task uses several.
+- A write that leaves nothing restorable changed (for example `reset-link`) reuses the newest snapshot instead of taking a slot.
+- Snapshots hold node links, upstream URLs, and the subscription token. They are written `0600`, never printed unmasked (`--show-secrets` only on explicit request), and must not be copied elsewhere.
+
+```sh
+python3 <skill_dir>/scripts/subboost.py backup list <sub_id_or_name>
+python3 <skill_dir>/scripts/subboost.py backup diff <sub_id_or_name> [<version>]      # snapshot vs. current
+python3 <skill_dir>/scripts/subboost.py backup show <sub_id_or_name> [<version>]
+python3 <skill_dir>/scripts/subboost.py backup restore <sub_id_or_name> [<version>]   # dry run; add --yes to apply
+```
+
+`<version>` is the number shown by `backup list`; omit it for the newest snapshot, which is the state right before the last change. `restore` snapshots the current state first, so it can itself be undone; re-run the `yaml` checks afterwards. For a deleted subscription pass its id: `restore --yes` recreates it with a new id and subscription link, and the old link stays invalid.
+
 ## Safeguards
 
 - Always modify via `subboost.py` (never send raw partial `PUT` payloads; the server overwrites `config` wholesale).
+- Never work around the snapshot step: no `curl` writes against the API, and never edit files under `~/.subboost/backups/` by hand.
 - Pass `--show-secrets` only when the user explicitly asks for their subscription link or upstream URLs.
 - Run `delete` or `reset-link` only when explicitly requested.

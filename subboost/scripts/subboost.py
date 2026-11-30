@@ -2,13 +2,15 @@
 """
 SubBoost Clash/Mihomo Subscription Management CLI.
 Uses Python 3 standard library only.
-Keeps credentials, cookies, and dynamically fetched instance metadata outside the skill directory.
+Keeps credentials, cookies, dynamically fetched instance metadata, and subscription backups
+outside the skill directory, all under ~/.subboost.
 """
 
 from __future__ import annotations
 
 import argparse
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -18,6 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from datetime import datetime, timezone
 from http.cookies import SimpleCookie
 from pathlib import Path
 from typing import Any
@@ -36,6 +39,13 @@ CUSTOM_RULE_TYPES: set[str] = {
 
 NO_RESOLVE_TYPES: set[str] = {"RULE-SET", "IP-CIDR", "IP-CIDR6", "IP-SUFFIX", "IP-ASN", "GEOIP"}
 METADATA_TTL_SECONDS = 24 * 3600
+DEFAULT_BACKUP_KEEP = 10
+BACKUP_FORMAT_VERSION = 1
+# Subscription fields a restore sends back; server-owned data such as subscriptionInfo is left alone.
+RESTORABLE_FIELDS = ("name", "urls", "nodes", "autoUpdateInterval", "smartNodeMatchingEnabled", "config")
+# Any non-GET request to a subscription path must follow a snapshot taken in the same invocation.
+_SUBSCRIPTION_WRITE_PATH = re.compile(r"^/api/subscriptions/([^/?]+)(?:/[^/]*)?$")
+_BACKUP_NAME = re.compile(r"^\d{8}T\d{6}-(\d{4,})-[a-z0-9-]+\.json$")
 
 
 class SubBoostError(Exception):
@@ -47,22 +57,22 @@ class SubBoostError(Exception):
         self.payload = payload
 
 
+def get_home_dir() -> Path:
+    """Root for everything the skill persists: config.json, cache/, backups/."""
+    explicit = os.environ.get("SUBBOOST_HOME", "").strip()
+    return Path(explicit).expanduser() if explicit else Path.home() / ".subboost"
+
+
 def get_config_path() -> Path:
-    explicit = os.environ.get("SUBBOOST_CONFIG", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "subboost" / "config.json"
+    return get_home_dir() / "config.json"
 
 
 def get_cache_dir() -> Path:
-    explicit = os.environ.get("SUBBOOST_CACHE_DIR", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
-    return base / "subboost"
+    return get_home_dir() / "cache"
+
+
+def get_backup_dir() -> Path:
+    return get_home_dir() / "backups"
 
 
 def get_cookie_file() -> Path:
@@ -73,8 +83,19 @@ def get_metadata_file() -> Path:
     return get_cache_dir() / "metadata.json"
 
 
+def ensure_private_dir(path: Path) -> None:
+    """Create a directory and any missing parents with owner-only access (0700)."""
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for item in reversed(missing):
+        item.mkdir(mode=0o700)
+
+
 def write_private_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_private_dir(path.parent)
     tmp = path.with_suffix(".tmp")
     content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -162,6 +183,18 @@ class SubBoostClient:
         self.timeout = timeout
         cookie_store = load_json_dict(get_cookie_file())
         self.cookies: dict[str, str] = dict(cookie_store.get(self.base_url) or {})
+        # Subscription ids snapshotted during this invocation; the guard below refuses all other writes.
+        self.backed_up: set[str] = set()
+
+    def _require_backup(self, method: str, path: str) -> None:
+        if method.upper() == "GET":
+            return
+        matched = _SUBSCRIPTION_WRITE_PATH.match(path)
+        if matched and urllib.parse.unquote(matched.group(1)) not in self.backed_up:
+            raise SubBoostError(
+                f"Refused {method} {path}: no snapshot of this subscription was taken, so a mistake could not be undone.",
+                code="BACKUP_REQUIRED",
+            )
 
     def _cookie_header(self) -> str:
         return "; ".join(f"{k}={v}" for k, v in self.cookies.items())
@@ -194,6 +227,7 @@ class SubBoostClient:
         headers: dict[str, str] | None = None,
         timeout: int | None = None,
     ) -> tuple[int, Any, str]:
+        self._require_backup(method, path)
         url = self.base_url + path
         req_headers = {"Accept": "application/json, text/plain, */*"}
         if self.cookies:
@@ -535,7 +569,11 @@ def resolve_subscription(client: SubBoostClient, identifier: str) -> dict[str, A
 
 def get_subscription_detail(client: SubBoostClient, identifier: str) -> dict[str, Any]:
     summary = resolve_subscription(client, identifier)
-    return client.request_json("GET", f"/api/subscriptions/{summary['id']}")["subscription"]
+    return fetch_subscription_detail(client, summary["id"])
+
+
+def fetch_subscription_detail(client: SubBoostClient, sub_id: str) -> dict[str, Any]:
+    return client.request_json("GET", f"/api/subscriptions/{sub_id}")["subscription"]
 
 
 def strip_emoji_and_space(text: str) -> str:
@@ -853,6 +891,300 @@ def deep_merge(dst: dict[str, Any], src: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+# ==================== Backups ====================
+
+
+def get_backup_keep() -> int:
+    raw = os.environ.get("SUBBOOST_BACKUP_KEEP", "").strip()
+    if not raw:
+        return DEFAULT_BACKUP_KEEP
+    if not raw.isdigit() or int(raw) < 1:
+        raise SubBoostError("SUBBOOST_BACKUP_KEEP must be a positive integer.", code="CONFIG_ERROR")
+    return int(raw)
+
+
+def command_label(args: argparse.Namespace) -> str:
+    """Invoked command as words, e.g. `rule add`. Arguments are never recorded: they can hold secrets."""
+    parts = [str(args.cmd)]
+    for attr in ("rule_cmd", "rs_cmd", "src_cmd", "node_cmd", "flt_cmd", "grp_cmd", "backup_cmd"):
+        value = getattr(args, attr, None)
+        if value:
+            parts.append(str(value))
+    return " ".join(parts)
+
+
+def _slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "modify"
+
+
+def instance_slug(base_url: str) -> str:
+    parsed = urllib.parse.urlsplit(base_url)
+    host = re.sub(r"[^a-z0-9.-]+", "-", (parsed.hostname or "").lower()).strip("-") or "instance"
+    return f"{host}_{parsed.port}" if parsed.port else host
+
+
+def backup_sub_dir(client: SubBoostClient, sub_id: str) -> Path:
+    return get_backup_dir() / instance_slug(client.base_url) / re.sub(r"[^A-Za-z0-9._-]", "_", sub_id)
+
+
+def restorable_state(sub: dict[str, Any]) -> dict[str, Any]:
+    return {k: sub[k] for k in RESTORABLE_FIELDS if k in sub}
+
+
+def state_hash(state: dict[str, Any]) -> str:
+    canonical = json.dumps(state, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def list_backups(sub_dir: Path) -> list[tuple[int, Path]]:
+    """(version, file) of every snapshot in a subscription's backup directory, oldest first."""
+    entries: list[tuple[int, Path]] = []
+    if sub_dir.is_dir():
+        for path in sub_dir.iterdir():
+            matched = _BACKUP_NAME.match(path.name)
+            if matched:
+                entries.append((int(matched.group(1)), path))
+    return sorted(entries, key=lambda entry: entry[1].name)
+
+
+def read_backup(path: Path) -> dict[str, Any]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise SubBoostError(f"Cannot read backup {path}: {exc}", code="BACKUP_CORRUPT") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("subscription"), dict):
+        raise SubBoostError(f"Backup {path} is not a valid subscription snapshot.", code="BACKUP_CORRUPT")
+    return doc
+
+
+def find_backup(sub_dir: Path, version: str | None) -> Path:
+    entries = list_backups(sub_dir)
+    if not entries:
+        raise SubBoostError(f"No backups found in {sub_dir}.", code="NOT_FOUND")
+    if not version:
+        return entries[-1][1]
+    wanted = version.lstrip("0")
+    for seq, path in entries:
+        if wanted in (str(seq), path.stem, path.name):
+            return path
+    available = ", ".join(str(seq) for seq, _ in entries)
+    raise SubBoostError(f"Backup version '{version}' not found. Available: {available}", code="NOT_FOUND")
+
+
+def backup_subscription(client: SubBoostClient, detail: dict[str, Any], args: argparse.Namespace) -> Path:
+    """
+    Snapshot a subscription exactly as it was read, before any write is sent, then prune old
+    snapshots. Raises BACKUP_FAILED when the snapshot cannot be stored; callers must let that
+    abort the command instead of writing.
+    """
+    sub_id = str(detail.get("id") or "")
+    if not sub_id:
+        raise SubBoostError("Subscription has no id, so it cannot be backed up.", code="BACKUP_FAILED")
+    keep = get_backup_keep()
+    digest = state_hash(restorable_state(detail))
+    label = command_label(args)
+    try:
+        sub_dir = backup_sub_dir(client, sub_id)
+        ensure_private_dir(sub_dir)
+        entries = list_backups(sub_dir)
+        same_as_newest = False
+        if entries:
+            try:
+                same_as_newest = read_backup(entries[-1][1]).get("stateHash") == digest
+            except SubBoostError:
+                same_as_newest = False
+        if same_as_newest:
+            # Nothing restorable changed since that snapshot; a duplicate would only burn a slot.
+            client.backed_up.add(sub_id)
+            print(f"backup: {entries[-1][1]} (state unchanged since this snapshot)", file=sys.stderr)
+            return entries[-1][1]
+        now = datetime.now(timezone.utc)
+        seq = entries[-1][0] + 1 if entries else 1
+        path = sub_dir / f"{now.strftime('%Y%m%dT%H%M%S')}-{seq:04d}-{_slug(label)}.json"
+        write_private_json(path, {
+            "formatVersion": BACKUP_FORMAT_VERSION,
+            "createdAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "instance": client.base_url,
+            "command": label,
+            "stateHash": digest,
+            "subscription": detail,
+        })
+    except OSError as exc:
+        raise SubBoostError(
+            f"Could not store a backup, aborting before any change was made: {exc}", code="BACKUP_FAILED"
+        ) from exc
+    client.backed_up.add(sub_id)
+    print(f"backup: {path}", file=sys.stderr)
+    for _, stale in list_backups(sub_dir)[:-keep]:
+        try:
+            stale.unlink()
+        except OSError as exc:
+            print(f"warning: could not prune old backup {stale}: {exc}", file=sys.stderr)
+    return path
+
+
+def resolve_backup_target(client: SubBoostClient, identifier: str) -> tuple[str, dict[str, Any] | None]:
+    """Subscription id with its live summary, or (id, None) when only its backups remain."""
+    try:
+        summary = resolve_subscription(client, identifier)
+    except SubBoostError as exc:
+        orphaned = backup_sub_dir(client, identifier)
+        if exc.code in ("NOT_FOUND", "AMBIGUOUS") and list_backups(orphaned):
+            return orphaned.name, None
+        raise
+    return summary["id"], summary
+
+
+def describe_backup(path: Path, doc: dict[str, Any]) -> str:
+    seq = _BACKUP_NAME.match(path.name).group(1).lstrip("0")
+    taken = str(doc.get("createdAt", "-")).replace("T", " ").rstrip("Z")
+    return f"snapshot #{seq} ({taken} UTC, taken before `{doc.get('command', '-')}`)"
+
+
+def load_backup_for(
+    client: SubBoostClient,
+    identifier: str,
+    version: str | None,
+) -> tuple[Path, dict[str, Any], dict[str, Any] | None]:
+    """(snapshot file, snapshot document, live subscription summary or None when it was deleted)."""
+    sub_id, summary = resolve_backup_target(client, identifier)
+    path = find_backup(backup_sub_dir(client, sub_id), version)
+    return path, read_backup(path), summary
+
+
+def redact_secrets(value: Any) -> Any:
+    """Mask anything that may carry credentials so a diff is safe to print."""
+    if isinstance(value, dict):
+        return {k: redact_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_secrets(v) for v in value]
+    if isinstance(value, str):
+        if "\n" in value or len(value) > 80:
+            return f"<{len(value)} chars>"
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value):
+            return mask_secret(value) if value.startswith(("http://", "https://")) else f"<{value.split('://', 1)[0]} link>"
+    return value
+
+
+def _flatten(value: Any, prefix: str, leaves: dict[str, Any], containers: dict[str, Any]) -> None:
+    """Map a nested object to path -> leaf. Lists of objects with a unique id/name are keyed by it."""
+    if isinstance(value, dict):
+        for key in sorted(value, key=str):
+            _flatten(value[key], f"{prefix}.{key}" if prefix else str(key), leaves, containers)
+        return
+    if isinstance(value, list):
+        if not value:
+            return  # An empty list has nothing to report; items that appear later show up as additions.
+        key_field = None
+        if all(isinstance(x, dict) for x in value):
+            key_field = next((k for k in ("id", "name") if all(isinstance(x.get(k), (str, int)) for x in value)), None)
+            if key_field and len({x[key_field] for x in value}) == len(value):
+                for item in value:
+                    item_path = f"{prefix}[{key_field}={item[key_field]}]"
+                    containers[item_path] = item
+                    _flatten(item, item_path, leaves, containers)
+                return
+    leaves[prefix] = value
+
+
+def _short_json(value: Any, limit: int) -> str:
+    text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def diff_subscriptions(old_sub: dict[str, Any], new_sub: dict[str, Any], show_secrets: bool = False) -> dict[str, Any]:
+    """Compare two subscription states. Everything returned is masked unless show_secrets is set."""
+    old_state = restorable_state(old_sub)
+    new_state = restorable_state(new_sub)
+    old_nodes = {str(n.get("name")): n for n in old_state.pop("nodes", []) if isinstance(n, dict)}
+    new_nodes = {str(n.get("name")): n for n in new_state.pop("nodes", []) if isinstance(n, dict)}
+    old_urls = [str(u) for u in old_state.pop("urls", [])]
+    new_urls = [str(u) for u in new_state.pop("urls", [])]
+    if not show_secrets:
+        old_state = redact_secrets(mask_subscription_obj(old_state, False))
+        new_state = redact_secrets(mask_subscription_obj(new_state, False))
+        old_urls = [mask_secret(u) for u in old_urls]
+        new_urls = [mask_secret(u) for u in new_urls]
+
+    old_leaves: dict[str, Any] = {}
+    old_containers: dict[str, Any] = {}
+    _flatten(old_state, "", old_leaves, old_containers)
+    new_leaves: dict[str, Any] = {}
+    new_containers: dict[str, Any] = {}
+    _flatten(new_state, "", new_leaves, new_containers)
+
+    removed = [p for p in old_containers if p not in new_containers]
+    added = [p for p in new_containers if p not in old_containers]
+    dropped_containers = tuple(removed + added)
+
+    def covered(path: str) -> bool:
+        # Leaves inside an added/removed container are reported as part of that container.
+        return any(path.startswith(f"{c}.") for c in dropped_containers)
+
+    config = [f"- {p} = {_short_json(old_containers[p], 200)}" for p in removed]
+    config += [f"+ {p} = {_short_json(new_containers[p], 200)}" for p in added]
+    config += [f"- {p} = {_short_json(old_leaves[p], 160)}" for p in old_leaves if p not in new_leaves and not covered(p)]
+    config += [f"+ {p} = {_short_json(new_leaves[p], 160)}" for p in new_leaves if p not in old_leaves and not covered(p)]
+    config += [
+        f"~ {p}: {_short_json(old_leaves[p], 160)} -> {_short_json(new_leaves[p], 160)}"
+        for p in old_leaves
+        if p in new_leaves and old_leaves[p] != new_leaves[p]
+    ]
+    shared = set(old_nodes) & set(new_nodes)
+    return {
+        "config": config,
+        "nodes": {
+            "before": len(old_nodes),
+            "after": len(new_nodes),
+            "removed": sorted(set(old_nodes) - set(new_nodes)),
+            "added": sorted(set(new_nodes) - set(old_nodes)),
+            "changed": sorted(n for n in shared if old_nodes[n] != new_nodes[n]),
+        },
+        "urls": {
+            "removed": [u for u in old_urls if u not in new_urls],
+            "added": [u for u in new_urls if u not in old_urls],
+        },
+    }
+
+
+def _has_changes(result: dict[str, Any]) -> bool:
+    nodes, urls = result["nodes"], result["urls"]
+    return bool(result["config"] or nodes["removed"] or nodes["added"] or nodes["changed"] or urls["removed"] or urls["added"])
+
+
+def print_diff(result: dict[str, Any], limit: int) -> None:
+    lines, nodes, urls = result["config"], result["nodes"], result["urls"]
+    if not _has_changes(result):
+        print("No differences.")
+        return
+    if lines:
+        print(f"Config / fields ({len(lines)} change(s)):")
+        for line in lines[:limit]:
+            print(f"  {line}")
+        if len(lines) > limit:
+            print(f"  ... (+{len(lines) - limit} more; raise --limit or use `backup show`)")
+    else:
+        print("Config / fields: unchanged")
+    if nodes["removed"] or nodes["added"] or nodes["changed"]:
+        print(f"Nodes: {nodes['before']} -> {nodes['after']}")
+        for label in ("removed", "added", "changed"):
+            names = nodes[label]
+            if names:
+                shown = ", ".join(json.dumps(n, ensure_ascii=False) for n in names[:10])
+                suffix = f" (+{len(names) - 10} more)" if len(names) > 10 else ""
+                print(f"  {label} {len(names)}: {shown}{suffix}")
+    else:
+        print(f"Nodes: unchanged ({nodes['before']})")
+    if urls["removed"] or urls["added"]:
+        print("URLs:")
+        for url in urls["removed"]:
+            print(f"  - {url}")
+        for url in urls["added"]:
+            print(f"  + {url}")
+    else:
+        print("URLs: unchanged")
+
+
 # ==================== Command Handlers ====================
 
 
@@ -923,6 +1255,8 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         "configPath": str(get_config_path()),
         "cookieFile": str(get_cookie_file()),
         "metadataFile": str(get_metadata_file()),
+        "home": str(get_home_dir()),
+        "backupDir": str(get_backup_dir()),
         "health": health,
         "auth": logged_in_via,
         "builtinModulesCount": len(meta.get("modules") or []),
@@ -935,6 +1269,7 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         print(f"URL:      {cfg['url']}")
         print(f"Health:   {health}")
         print(f"Auth:     OK ({logged_in_via}, user={cfg['username']})")
+        print(f"Home:     {get_home_dir()} (config.json, cache/, backups/)")
         print(f"Metadata: {len(meta.get('modules') or [])} built-in modules synced from instance")
         print(f"Subs:     {len(subs)}")
         for s in subs:
@@ -985,16 +1320,8 @@ def cmd_list(args: argparse.Namespace) -> None:
             print(f"  yamlUrl={s.get('yamlUrl')}")
 
 
-def cmd_show(args: argparse.Namespace) -> None:
-    cfg = load_runtime_config()
-    client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
-    detail = get_subscription_detail(client, args.subscription)
-    if args.json:
-        print(json.dumps(mask_subscription_obj(detail, args.show_secrets), ensure_ascii=False, indent=2))
-        return
-
-    meta = get_instance_metadata(client)
-    masked = mask_subscription_obj(detail, args.show_secrets)
+def print_subscription_detail(masked: dict[str, Any], meta: dict[str, Any]) -> None:
+    """Human-readable overview of an already masked subscription object."""
     sub_cfg = masked.get("config") or {}
     info = masked.get("subscriptionInfo") or {}
     print(f"Subscription: {masked['name']} (id={masked['id']}, primary={masked.get('isPrimary')})")
@@ -1027,7 +1354,7 @@ def cmd_show(args: argparse.Namespace) -> None:
     if len(nodes) > 15:
         print(f"  ... ({len(nodes) - 15} more nodes; use `nodes` subcommand to inspect)")
 
-    enabled_groups = get_effective_enabled_modules(detail.get("config") or {}, meta)
+    enabled_groups = get_effective_enabled_modules(sub_cfg, meta)
     print(f"\nEnabled Built-in Groups ({len(enabled_groups)}): {', '.join(enabled_groups)}")
     custom_groups = sub_cfg.get("customProxyGroups") or []
     if custom_groups:
@@ -1048,10 +1375,21 @@ def cmd_show(args: argparse.Namespace) -> None:
         for rs in custom_sets:
             print(f"  - [{rs.get('id')}] {rs.get('name')} ({rs.get('behavior')}/{rs.get('format', 'mrs')}) {rs.get('path')} -> {rs.get('target')}")
 
-    is_full, order = resolve_current_order_keys(detail.get("config") or {}, meta)
+    is_full, order = resolve_current_order_keys(sub_cfg, meta)
     print(f"\nRule Order Mode: {'full' if is_full else 'editable-only'} ({len(order)} pre-match entries)")
     if sub_cfg.get("nodeNameFilter"):
         print(f"NodeNameFilter: {json.dumps(sub_cfg['nodeNameFilter'], ensure_ascii=False)}")
+
+
+def cmd_show(args: argparse.Namespace) -> None:
+    cfg = load_runtime_config()
+    client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
+    detail = get_subscription_detail(client, args.subscription)
+    if args.json:
+        print(json.dumps(mask_subscription_obj(detail, args.show_secrets), ensure_ascii=False, indent=2))
+        return
+
+    print_subscription_detail(mask_subscription_obj(detail, args.show_secrets), get_instance_metadata(client))
 
 
 def cmd_nodes(args: argparse.Namespace) -> None:
@@ -1136,6 +1474,7 @@ def cmd_refresh(args: argparse.Namespace) -> None:
     cfg = load_runtime_config()
     client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
     summary = resolve_subscription(client, args.subscription)
+    backup_subscription(client, fetch_subscription_detail(client, summary["id"]), args)
     res = client.request_json("POST", f"/api/subscriptions/{summary['id']}/refresh", timeout=120)
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -1220,6 +1559,7 @@ def cmd_rule_add(args: argparse.Namespace) -> None:
     if args.position:
         sub_cfg["ruleOrder"] = apply_rule_position(sub_cfg, meta, f"custom-rule:{rule_id}", args.position)
 
+    backup_subscription(client, detail, args)
     updated = put_subscription(client, detail["id"], {"config": sub_cfg})
     out = {"ok": True, "added": new_rule, "orderKey": f"custom-rule:{rule_id}", "subscriptionId": updated["id"]}
     if warn:
@@ -1264,6 +1604,7 @@ def cmd_rule_remove(args: argparse.Namespace) -> None:
     if isinstance(sub_cfg.get("ruleOrder"), list):
         sub_cfg["ruleOrder"] = [k for k in sub_cfg["ruleOrder"] if k not in removed_keys]
 
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"config": sub_cfg})
     if args.json:
         print(json.dumps({"ok": True, "removed": removed}, ensure_ascii=False, indent=2))
@@ -1301,6 +1642,7 @@ def cmd_rule_move(args: argparse.Namespace) -> None:
 
     new_order = apply_rule_position(sub_cfg, meta, key, to_pos)
     sub_cfg["ruleOrder"] = new_order
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"config": sub_cfg})
     if args.json:
         print(json.dumps({"ok": True, "key": key, "to": to_pos, "ruleOrder": new_order}, ensure_ascii=False, indent=2))
@@ -1340,6 +1682,7 @@ def cmd_ruleset_add(args: argparse.Namespace) -> None:
     if args.position:
         sub_cfg["ruleOrder"] = apply_rule_position(sub_cfg, meta, f"custom-rule-set:{rs_id}", args.position)
 
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"config": sub_cfg})
     out = {"ok": True, "added": rs_obj, "orderKey": f"custom-rule-set:{rs_id}"}
     if warn:
@@ -1365,6 +1708,7 @@ def cmd_ruleset_remove(args: argparse.Namespace) -> None:
     key = f"custom-rule-set:{args.id.strip()}"
     if isinstance(sub_cfg.get("ruleOrder"), list):
         sub_cfg["ruleOrder"] = [k for k in sub_cfg["ruleOrder"] if k != key]
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"config": sub_cfg})
     print(f"Removed rule-set '{args.id}'.")
 
@@ -1426,6 +1770,7 @@ def cmd_source_add(args: argparse.Namespace) -> None:
     sub_cfg["sources"] = sources
     urls = sync_urls_from_sources(sub_cfg, detail.get("urls"))
 
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"urls": urls, "config": sub_cfg})
     out: dict[str, Any] = {"ok": True, "sourceId": new_source["id"], "type": args.type, "refreshed": False}
 
@@ -1464,6 +1809,7 @@ def cmd_source_remove(args: argparse.Namespace) -> None:
     if not urls and not nodes and not kept:
         raise SubBoostError("Cannot remove the last source when no nodes remain (SubBoost requires at least 1 URL or node).", code="VALIDATION_ERROR")
 
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"urls": urls, "nodes": nodes, "config": sub_cfg})
     if args.refresh and kept:
         res = client.request_json("POST", f"/api/subscriptions/{detail['id']}/refresh", timeout=120)
@@ -1511,6 +1857,7 @@ def cmd_node_remove(args: argparse.Namespace) -> None:
     if not kept and not (detail.get("urls") or []):
         raise SubBoostError("Removing all nodes leaves 0 nodes and 0 URLs, which SubBoost rejects.", code="VALIDATION_ERROR")
 
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"nodes": kept})
     if args.json:
         print(json.dumps({"ok": True, "removedCount": len(removed), "remainingCount": len(kept), "removed": removed}, ensure_ascii=False, indent=2))
@@ -1530,6 +1877,7 @@ def cmd_node_rename(args: argparse.Namespace) -> None:
             changed += 1
     if changed == 0:
         raise SubBoostError(f"Node '{args.old_name}' not found.", code="NOT_FOUND")
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"nodes": nodes})
     print(f"Renamed {changed} node(s): '{args.old_name}' -> '{args.new_name}'.")
 
@@ -1557,6 +1905,7 @@ def cmd_filter_set(args: argparse.Namespace) -> None:
         flt.setdefault("excludeRegexes", [])
         sub_cfg["nodeNameFilter"] = flt
 
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"config": sub_cfg})
     print(f"Updated nodeNameFilter: {json.dumps(sub_cfg.get('nodeNameFilter'), ensure_ascii=False)}")
 
@@ -1633,6 +1982,7 @@ def cmd_group_toggle(args: argparse.Namespace) -> None:
     sub_cfg["enabledRules"] = enabled
     if "enabledProxyGroups" in sub_cfg:
         sub_cfg["enabledProxyGroups"] = enabled
+    backup_subscription(client, detail, args)
     put_subscription(client, detail["id"], {"config": sub_cfg})
     print(f"Updated enabledGroups ({len(enabled)}): {', '.join(enabled)}")
 
@@ -1663,6 +2013,7 @@ def cmd_patch(args: argparse.Namespace) -> None:
     if not put_body:
         raise SubBoostError("Patch object has no recognized subscription fields.", code="VALIDATION_ERROR")
 
+    backup_subscription(client, detail, args)
     updated = put_subscription(client, detail["id"], put_body)
     print(json.dumps(mask_subscription_obj(updated, args.show_secrets), ensure_ascii=False, indent=2))
 
@@ -1701,6 +2052,7 @@ def cmd_create(args: argparse.Namespace) -> None:
     }
     created = client.request_json("POST", "/api/subscriptions", body=body)["subscription"]
     if not args.no_refresh:
+        backup_subscription(client, fetch_subscription_detail(client, created["id"]), args)
         client.request_json("POST", f"/api/subscriptions/{created['id']}/refresh", timeout=120)
         created = client.request_json("GET", f"/api/subscriptions/{created['id']}")["subscription"]
     print(json.dumps(mask_subscription_obj(created, args.show_secrets), ensure_ascii=False, indent=2))
@@ -1710,6 +2062,7 @@ def cmd_delete(args: argparse.Namespace) -> None:
     cfg = load_runtime_config()
     client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
     summary = resolve_subscription(client, args.subscription)
+    backup_subscription(client, fetch_subscription_detail(client, summary["id"]), args)
     client.request_json("DELETE", f"/api/subscriptions/{summary['id']}")
     print(f"Deleted subscription '{summary['name']}' ({summary['id']}).")
 
@@ -1718,6 +2071,7 @@ def cmd_reset_link(args: argparse.Namespace) -> None:
     cfg = load_runtime_config()
     client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
     summary = resolve_subscription(client, args.subscription)
+    backup_subscription(client, fetch_subscription_detail(client, summary["id"]), args)
     res = client.request_json(
         "POST",
         f"/api/subscriptions/{summary['id']}/reset-link",
@@ -1750,12 +2104,133 @@ def cmd_settings(args: argparse.Namespace) -> None:
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
+def cmd_backup_list(args: argparse.Namespace) -> None:
+    cfg = load_runtime_config()
+    client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
+    sub_id, summary = resolve_backup_target(client, args.subscription)
+    sub_dir = backup_sub_dir(client, sub_id)
+    entries = [(seq, path, read_backup(path)) for seq, path in list_backups(sub_dir)]
+    if summary is not None:
+        name = summary["name"]
+    elif entries:
+        name = entries[-1][2]["subscription"].get("name", sub_id)
+    else:
+        name = sub_id
+    rows = [{
+        "version": seq,
+        "file": str(path),
+        "createdAt": doc.get("createdAt"),
+        "command": doc.get("command"),
+        "nodes": len(doc["subscription"].get("nodes") or []),
+        "rules": len((doc["subscription"].get("config") or {}).get("customRules") or []),
+        "sources": len((doc["subscription"].get("config") or {}).get("sources") or []),
+    } for seq, path, doc in entries]
+    if args.json:
+        print(json.dumps({
+            "subscriptionId": sub_id,
+            "name": name,
+            "dir": str(sub_dir),
+            "keep": get_backup_keep(),
+            "backups": rows,
+        }, ensure_ascii=False, indent=2))
+        return
+    print(f"Backups for '{name}' ({sub_id}): {sub_dir} (keep={get_backup_keep()})")
+    if not rows:
+        print("  (none)")
+        return
+    print(f"  {'Version':<8} {'Time (UTC)':<20} {'Before':<15} State")
+    for row in reversed(rows):
+        taken = str(row["createdAt"]).replace("T", " ").rstrip("Z")
+        print(
+            f"  {row['version']:<8} {taken:<20} {str(row['command']):<15} "
+            f"nodes={row['nodes']} rules={row['rules']} sources={row['sources']}"
+        )
+    if summary is None:
+        print("  (no longer on the instance; `backup restore` recreates it)")
+
+
+def cmd_backup_show(args: argparse.Namespace) -> None:
+    cfg = load_runtime_config()
+    client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
+    path, doc, _ = load_backup_for(client, args.subscription, args.version)
+    snapshot = mask_subscription_obj(doc["subscription"], args.show_secrets)
+    if args.json:
+        meta = {k: doc[k] for k in ("createdAt", "command", "stateHash") if k in doc}
+        print(json.dumps({"file": str(path), **meta, "subscription": snapshot}, ensure_ascii=False, indent=2))
+        return
+    print(f"Showing {describe_backup(path, doc)}")
+    print_subscription_detail(snapshot, get_instance_metadata(client))
+
+
+def cmd_backup_diff(args: argparse.Namespace) -> None:
+    cfg = load_runtime_config()
+    client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
+    path, doc, summary = load_backup_for(client, args.subscription, args.version)
+    if summary is None:
+        raise SubBoostError(
+            f"Subscription '{args.subscription}' is no longer on the instance, so there is no current state to diff against. "
+            "Use `backup show` or `backup restore` instead.",
+            code="NOT_FOUND",
+        )
+    current = fetch_subscription_detail(client, summary["id"])
+    print(f"Changes since {describe_backup(path, doc)}, compared with the current '{summary['name']}':")
+    print_diff(diff_subscriptions(doc["subscription"], current, args.show_secrets), args.limit)
+
+
+def cmd_backup_restore(args: argparse.Namespace) -> None:
+    cfg = load_runtime_config()
+    client = SubBoostClient(cfg["url"], cfg["username"], cfg["password"])
+    path, doc, summary = load_backup_for(client, args.subscription, args.version)
+    snapshot = doc["subscription"]
+    target = restorable_state(snapshot)
+    origin = describe_backup(path, doc)
+
+    if summary is None:
+        sub_id = str(snapshot.get("id") or args.subscription)
+        print(f"Subscription '{snapshot.get('name')}' ({sub_id}) is no longer on the instance. It will be recreated from {origin}.")
+        if not args.yes:
+            print("Dry run: nothing was changed. Re-run with --yes to recreate it.")
+            return
+        created = client.request_json(
+            "POST",
+            "/api/subscriptions",
+            body={k: target[k] for k in ("name", "urls", "nodes", "config") if k in target},
+        )["subscription"]
+        sub_id = created["id"]
+        backup_subscription(client, fetch_subscription_detail(client, sub_id), args)
+        leftover = {k: target[k] for k in ("autoUpdateInterval", "smartNodeMatchingEnabled") if k in target}
+        if leftover:
+            put_subscription(client, sub_id, leftover)
+        print(f"Recreated as '{created.get('name')}' ({sub_id}) with a new id and subscription link; the old link stays invalid.")
+    else:
+        sub_id = summary["id"]
+        current = fetch_subscription_detail(client, sub_id)
+        result = diff_subscriptions(snapshot, current, args.show_secrets)
+        print(f"Restoring '{summary['name']}' ({sub_id}) from {origin}.")
+        print_diff(result, args.limit)
+        if not _has_changes(result):
+            print("Current state already matches this snapshot; nothing to restore.")
+            return
+        if not args.yes:
+            print("Dry run: nothing was changed. Re-run with --yes to restore.")
+            return
+        backup_subscription(client, current, args)
+        put_subscription(client, sub_id, target)
+
+    restored = fetch_subscription_detail(client, sub_id)
+    if state_hash(restorable_state(restored)) == doc.get("stateHash"):
+        print(f"Restored state matches {origin}.")
+    else:
+        print(f"Restored, but the instance returned a state that differs from {origin}:")
+        print_diff(diff_subscriptions(snapshot, restored, args.show_secrets), args.limit)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="SubBoost Clash/Mihomo Subscription Manager")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     # init
-    sp = sub.add_parser("init", help="Write ~/.config/subboost/config.json and verify login")
+    sp = sub.add_parser("init", help="Write ~/.subboost/config.json and verify login")
     sp.add_argument("--url")
     sp.add_argument("--username")
     sp.add_argument("--password")
@@ -1989,6 +2464,37 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("settings", help="Get or update allowUnsafeSubscriptionSources")
     sp.add_argument("--allow-unsafe", choices=["true", "false"])
     sp.set_defaults(func=cmd_settings)
+
+    # backup
+    sp_bak = sub.add_parser("backup", help="List, inspect, diff, or restore pre-change subscription snapshots")
+    bsub = sp_bak.add_subparsers(dest="backup_cmd", required=True)
+
+    sp = bsub.add_parser("list", help="List retained snapshots of a subscription")
+    sp.add_argument("subscription", help="Subscription id/name/@primary, or the id of a deleted subscription")
+    sp.add_argument("--json", action="store_true")
+    sp.set_defaults(func=cmd_backup_list)
+
+    sp = bsub.add_parser("show", help="Print a snapshot (masked unless --show-secrets)")
+    sp.add_argument("subscription")
+    sp.add_argument("version", nargs="?", help="Version from `backup list`; defaults to the newest")
+    sp.add_argument("--json", action="store_true")
+    sp.add_argument("--show-secrets", action="store_true")
+    sp.set_defaults(func=cmd_backup_show)
+
+    sp = bsub.add_parser("diff", help="Show what changed between a snapshot and the current subscription")
+    sp.add_argument("subscription")
+    sp.add_argument("version", nargs="?")
+    sp.add_argument("--limit", type=int, default=60)
+    sp.add_argument("--show-secrets", action="store_true")
+    sp.set_defaults(func=cmd_backup_diff)
+
+    sp = bsub.add_parser("restore", help="Restore a snapshot (dry run unless --yes)")
+    sp.add_argument("subscription")
+    sp.add_argument("version", nargs="?")
+    sp.add_argument("--limit", type=int, default=60)
+    sp.add_argument("--yes", action="store_true", help="Overwrite the current subscription (or recreate a deleted one)")
+    sp.add_argument("--show-secrets", action="store_true")
+    sp.set_defaults(func=cmd_backup_restore)
 
     return p
 
