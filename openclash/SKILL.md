@@ -5,7 +5,7 @@ description: Manage OpenClash on an OpenWrt router over SSH and the Clash/Mihomo
 
 # OpenWrt OpenClash Manager
 
-Control OpenClash on an OpenWrt router via `scripts/openclash.py` (relative to this skill directory) using Python 3 stdlib + SSH. Never store router hosts, IPs, SSH keys, or passwords inside the skill directory; runtime config lives in `~/.config/openclash/config.json` (with `0600` permissions) or `OPENCLASH_SSH_TARGET` / `OPENCLASH_SSH_PORT` / `OPENCLASH_SSH_IDENTITY` / `OPENCLASH_SSH_PASSWORD`.
+Control OpenClash on an OpenWrt router via `scripts/openclash.py` (relative to this skill directory) using Python 3 stdlib + SSH. Never store router hosts, IPs, SSH keys, or passwords inside the skill directory; the only thing persisted on this machine is `~/.openclash/config.json` (`0600`), holding the SSH target and an optional port / identity / password. Set `OPENCLASH_HOME` to relocate it, or bypass the file with `OPENCLASH_SSH_TARGET` / `OPENCLASH_SSH_PORT` / `OPENCLASH_SSH_IDENTITY` / `OPENCLASH_SSH_PASSWORD`.
 
 ## 1. Connect
 

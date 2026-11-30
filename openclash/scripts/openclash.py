@@ -42,17 +42,18 @@ class OpenClashError(Exception):
         self.payload = payload
 
 
+def get_home_dir() -> Path:
+    """Root for everything the skill persists on this machine (only config.json today)."""
+    explicit = os.environ.get("OPENCLASH_HOME", "").strip()
+    return Path(explicit).expanduser() if explicit else Path.home() / ".openclash"
+
+
 def get_config_path() -> Path:
-    explicit = os.environ.get("OPENCLASH_CONFIG", "").strip()
-    if explicit:
-        return Path(explicit).expanduser()
-    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
-    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
-    return base / "openclash" / "config.json"
+    return get_home_dir() / "config.json"
 
 
 def write_private_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = path.with_suffix(".tmp")
     content = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1408,7 +1409,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_init = sub.add_parser("init", parents=[common], help="Save router SSH target/auth to ~/.config/openclash/config.json")
+    p_init = sub.add_parser("init", parents=[common], help="Save router SSH target/auth to ~/.openclash/config.json")
     p_init.add_argument("--host", help="Router IP or hostname (combined with --user if --target omitted)")
     p_init.add_argument("--user", default="root", help="SSH username when using --host (default: root)")
     p_init.add_argument("--prompt-password", action="store_true", help="Prompt interactively for SSH password")
